@@ -1,0 +1,2064 @@
+---
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+# Tarification RC automobile : GLM vs XGBoost
+
+AUTEUR : Joannie JATSA, Gildas KETCHATCHAM, Dibal PANDI
+
+Import
+
+```{r install, eval=FALSE}
+# Installation (à exécuter une seule fois) : voir aussi install_packages.R
+install.packages(c("xts", "sp", "zoo"))
+install.packages("CASdatasets", repos = "https://dutangc.perso.math.cnrs.fr/RRepository/pub/", type="source")
+install.packages("dplyr")
+# En binaire forcé
+install.packages("rlang", type = "binary")
+install.packages("dplyr", type = "binary")
+install.packages("skimr")
+install.packages("evir")
+install.packages("AER")
+install.packages("Metrics")
+install.packages("pscl")
+```
+
+```{r packages}
+library(pscl)
+library(Metrics)
+library(corrplot)
+library(questionr)
+library(evir)
+library(CASdatasets)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(skimr)
+library(stringr)
+library(AER)
+```
+
+## 1. data Preparation
+
+```{r}
+data("freMTPLfreq")
+data("freMTPLsev")
+
+dim(freMTPLfreq)
+dim(freMTPLsev)
+
+head(freMTPLfreq)
+head(freMTPLsev)
+```
+
+```{r}
+sapply(freMTPLfreq, class)
+summary(freMTPLfreq)
+summary(freMTPLsev)
+```
+
+### 1.1 Jointure
+
+Vérification de la clé de jointure PolicyID
+
+```{r}
+cat("Nombre de polices uniques (freq) :", n_distinct(freMTPLfreq$PolicyID),"\n")
+cat("Nombre de sinistres (sev) :",nrow(freMTPLsev), "\n")
+cat("Nombre de polices avec sinistre (sev) :", n_distinct(freMTPLsev$PolicyID),"\n")
+cat("Nombre de réclammations (freq) :", sum(freMTPLfreq$ClaimNb != 0, na.rm = TRUE),"\n")
+```
+
+Le nombre de polices uniques (freq) vaut 413169(qui correspond à la
+dimension de freMTPLfreq), le nombre de sinistres (sev) vaut 16181 et le
+nombre de polices avec sinistre (sev) : 15390 ce qui nous conduit à
+aggreger les montants de sinistres par police avant la jointure des
+tables freMTPLsev et freMTPLfreq.
+
+```{r}
+sev_agg <- aggregate(freMTPLsev$ClaimAmount, list(freMTPLsev$PolicyID), sum)
+colnames(sev_agg) <- c("PolicyID", "cout_total")
+head(sev_agg)
+dim(sev_agg)
+```
+
+Jointure
+
+```{r}
+RC_sev <- merge(freMTPLsev, freMTPLfreq, by="PolicyID", all.x=TRUE, all.y=FALSE)
+RC_freq <- merge(freMTPLfreq, sev_agg, by="PolicyID", all.x=TRUE, all.y=FALSE)
+RC_freq$cout_total <- replace(RC_freq$cout_total, which(is.na(RC_freq$cout_total)), 0)
+head(RC_freq)
+dim(RC_freq)
+```
+
+```{r}
+print(paste("Jeu de données fusionné :", nrow(RC_freq), "polices"))
+
+nb_avec  <- sum(RC_freq$cout_total > 0, na.rm = TRUE)
+prop_avec <- mean(RC_freq$cout_total > 0, na.rm = TRUE)
+print(paste("Polices avec sinistres :",nb_avec,
+            paste0("(", round(100 * prop_avec, 1), "%)")))
+
+nb_sans  <- sum(RC_freq$cout_total == 0, na.rm = TRUE)
+prop_sans <- mean(RC_freq$cout_total == 0, na.rm = TRUE)
+print(paste("Polices sans sinistres :",nb_sans,
+       paste0("(", round(100 * prop_sans, 1), "%)")))
+```
+
+Avec 96,3% de polices sans sinistre, on est dans un cas typique de
+données zéro-inflatées. D'où l'usage de la régression de Poisson (ou
+binomiale négative, ou zero-inflated) plutôt que des moindres carrés,
+qui échoueraient à capturer les rares sinistres.
+
+### 1.2 Nettoyage de données
+
+- On regarde s'il y a des colonnes avec de NA
+
+- Des contrats avec la colonne Exposure mal renseigné (\>1 ou \<0 )
+
+```{r}
+print("Valeurs manquantes par colonne:")
+print(colSums(is.na(RC_freq)))
+print(paste("Nombre total de ligne avec NA:", sum(!complete.cases(RC_freq))))
+print(paste("Exposure range: [", min(RC_freq$Exposure), ",", max(RC_freq$Exposure), "]"))
+print(paste("Police avec Exposure > 1:", sum(RC_freq$Exposure > 1)))
+print(paste("Police avec Exposure <= 0:", sum(RC_freq$Exposure <= 0)))
+print(paste("Police avec une courte exposition (< 0.01):", sum(RC_freq$Exposure < 0.01)))
+```
+
+Quelques corrections : Afin de ne pas perdre l'information, on va les
+caper :
+
+- On cape les contrats avec une exposition supérieure à 1 : en effet, en
+  assurance auto, l'exposition est **la durée de couverture** sur
+  l'année et `Exposure > 1` n'a **pas de sens physique** (on ne peut pas
+  être couvert plus d'un an sur une période d'un an).
+
+```{r}
+hist(RC_freq$Exposure)
+sum(RC_freq$Exposure > 1)
+summary(RC_freq[RC_freq$Exposure > 1, "ClaimNb"])
+summary(RC_freq[RC_freq$Exposure <= 1, "ClaimNb"])
+summary(RC_freq[RC_freq$Exposure > 1, "cout_total"])
+summary(RC_freq[RC_freq$Exposure <= 1, "cout_total"])
+
+RC_freq$Exposure <- pmin(RC_freq$Exposure, 1)
+RC_sev$Exposure <- pmin(RC_sev$Exposure, 1)
+```
+
+- On cape les contrats dont l'âge de véhicule est supérieur à 98.
+
+```{r}
+hist(RC_freq$CarAge)
+tail(sort(RC_freq$CarAge), 50)
+sum(RC_freq$CarAge > 98)
+summary(RC_freq[RC_freq$CarAge > 98, "ClaimNb"])
+summary(RC_freq[RC_freq$CarAge <= 98, "ClaimNb"])
+
+
+summary(RC_freq[RC_freq$CarAge > 98, "cout_total"])
+summary(RC_freq[RC_freq$CarAge <= 98, "cout_total"])
+RC_freq$CarAge <- pmin(RC_freq$CarAge, 98)
+RC_sev$CarAge <- pmin(RC_sev$CarAge, 98)
+```
+
+Renommage des colonnes Region et Brand
+
+```{r}
+levels(RC_freq$Brand)
+```
+
+```{r}
+newBrand <- c("F",      # Fiat
+              "JK",     # Japanese (except Nissan) or Korean
+              "MCB",    # Mercedes, Chrysler or BMW
+              "OGF",    # Opel, General Motors or Ford
+              "Other",  # other
+              "RNC",    # Renault, Nissan or Citroen
+              "VASS")   # Volkswagen, Audi, Skoda or Seat
+cbind(levels(RC_freq$Brand), newBrand)
+levels(RC_freq$Brand) <- newBrand
+levels(RC_sev$Brand) <- newBrand
+
+newRegion <- c("Aq",     # Aquitaine
+               "BNorm",  # Basse-Normandie
+               "Bre",    # Bretagne
+               "Ce",     # Centre
+               "HNorm",  # Haute-Normandie
+               "IDF",    # Ile-de-France
+               "Lim",    # Limousin
+               "NPdC",   # Nord-Pas-de-Calais
+               "PdlL",   # Pays-de-la-Loire
+               "PC")     # Poitou-Charentes
+
+
+cbind(levels(RC_freq$Region), newRegion)
+levels(RC_freq$Region) <- newRegion
+levels(RC_sev$Region) <- newRegion
+
+```
+
+```{r}
+# KPI
+RC_freq$Frequence <- RC_freq$ClaimNb / RC_freq$Exposure
+RC_freq$AvgClaimAmount <- ifelse(RC_freq$ClaimNb > 0, RC_freq$cout_total / RC_freq$ClaimNb, 0)
+RC_freq$PurePremium <- RC_freq$cout_total / RC_freq$Exposure
+
+
+total_exposure <- sum(RC_freq$Exposure)
+total_claims <- sum(RC_freq$ClaimNb)
+total_amount <- sum(RC_freq$cout_total)
+
+
+print(paste("Exposition totale gagnée :", format(total_exposure, big.mark = ","), "années-police"))
+print(paste("Nombre total de sinistres :", format(total_claims, big.mark = ",")))
+print(paste("Montant total des sinistres : EUR", format(round(total_amount), big.mark = ",")))
+print(paste("Fréquence du portefeuille :", round(total_claims / total_exposure, 4), "sinistres/an"))
+print(paste("Sévérité moyenne du portefeuille : EUR", format(round(total_amount / total_claims), big.mark = ",")))
+print(paste("Prime pure du portefeuille : EUR", format(round(total_amount /total_exposure), big.mark = ","), "/an"))
+```
+
+> Ces chiffres doivent avoir un sens intuitif :
+>
+> - **Fréquence \~7%** (0,0698) signifie qu'environ 1 police sur 14 a un
+>   sinistre par an.
+>
+> - **Sévérité moyenne de 2 130 €** nous donne le coût moyen lorsqu'un
+>   sinistre survient.
+>
+> - **Prime pure de 149 €/an** correspond à ce qu'il faut facturer
+>   (avant chargements pour frais, marge bénéficiaire, etc.).
+>
+> L'objectif sera dans un premier temps d'estimer comment ces trois
+> quantités varient en fonction des facteurs de risque.
+
+Avant de construire les modèles faisons d'abord une analyse exploratoire
+des données :
+
+## 2. Analyse exploratoire
+
+### 2.1) Recherche de cout IRSA-IDA
+
+La convention IRSA (Indemnisation Résiduelle Suite à Accident) et IDA
+(Indemnité pour Dommages Corporels) définit des **montants
+forfaitaires** d'indemnisation pour les préjudices corporels en
+assurance automobile. Ces montants, révisés annuellement par les
+assureurs, permettent de simplifier et d'accélérer l'indemnisation des
+victimes sans passer par une évaluation individualisée.
+
+Dans notre base de données, certains sinistres sont indemnisés selon ces
+montants forfaitaires (Voir la description des données) contrairement
+aux sinistres "attritionnels" dont les coûts sont variables et continus.
+
+De ce fait dans notre modélisation :
+
+Ces sinistres forfaitaires seront retirés de la base et seront modélisés
+à part pour deux raisons :
+
+1.  **Nature différente** : Leur coût n'est pas issu d'un processus
+    continu mais d'une convention forfaitaire
+
+2.  **Prévisibilité** : Leur montant est connu à l'avance (ou quasi), ce
+    qui justifie un traitement spécifique en tarification.
+
+De ce fait passons à la détection de ces montants:
+
+```{r}
+hist(RC_sev$ClaimAmount, 
+     breaks = 50,
+     main = "Distribution des coûts compris entre 50 et 8000",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     border = "white")
+hist(RC_sev$ClaimAmount[RC_sev$ClaimAmount > 50 & RC_sev$ClaimAmount < 8000], 
+     breaks = 50,
+     main = "Distribution des coûts compris entre 50 et 8000",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     border = "white")
+```
+
+Nous avons tracé la distribution des coûts de sinistres entre 50 et 8000
+afin de mieux observer la tendance de sinistres car ayant des sinistres
+extrêmes la tendance n'est pas observable facilement(Voir première
+image).
+
+Cette distribution empirique des coûts présente une **forte
+concentration des sinistres sur les petits montants** avec une
+décroissance rapide. On observe notamment une accumulation des sinistres
+entre **500€ et 2000€**, avec plusieurs pics visibles dans cette zone.
+
+Cette concentration suggère la présence de **montants forfaitaires**
+correspondant probablement aux conventions IRSA-IDA en vigueur à la
+période de collecte des données.
+
+\
+Faisons un zoom :
+
+```{r}
+hist(RC_sev$ClaimAmount[RC_sev$ClaimAmount > 0 & RC_sev$ClaimAmount < 2000], 
+     breaks = 50,
+     main = "Zoom sur les coûts < 2000",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     border = "white")
+```
+
+En examinant les montants les plus fréquents, on identifie des pics
+marqués entre **1000€ et 1500€** (ex: 1138€, 1142€, 1157€, 1164€, 1193€,
+etc.). Ces valeurs correspondent aux montants des forfaits IRSA-IDA
+publiés entre **2014 et 2017** (voir tableau ci-dessous) :
+
+| Année   | 2014   | 2015   | 2016   | 2017   |
+|---------|--------|--------|--------|--------|
+| Montant | 1272 € | 1308 € | 1354 € | 1420 € |
+
+Notre base de données ayant été utilisée en **2018**, il est plausible
+que ces montants fréquents reflètent les forfaits IDA de cette période.
+Bien que les montants exacts de la convention ne correspondent pas
+parfaitement aux valeurs observées, cela s'explique par :
+
+- Les montants définis dans la convention sont des **montants limites**
+  (plafonds), les valeurs réelles peuvent être inférieures
+
+- En cas de **responsabilité partagée à 50%**, ces montants peuvent être
+  **réduits de moitié**
+
+- La plage historique exacte des données n'est pas documentée
+
+Ainsi, nous considérerons que les sinistres dont les montants figurent
+parmi les 3 grands pics identifiés (entre 1000€ et 1300€) sont des
+sinistres **forfaitaires IRSA-IDA** à modéliser à part.
+
+```{r}
+frequent_amounts <- sort(table(RC_sev$ClaimAmount[RC_sev$ClaimAmount > 0]), decreasing = TRUE)
+print("Montants de sinistres les plus fréquents (potentiels IRSA-IDA) :")
+head(frequent_amounts, 30)
+```
+
+On remarque que les montants de sinistres les plus fréquents sont ceux
+compris entre 1100 et 1300. Ces montants sont donc considérés comme des
+montants IRSA-IDA.
+
+```{r}
+seuil_bas <- 1100
+seuil_haut <- 1300
+
+RC_sev$cout_IDA <- 0
+RC_sev$cout_NIDA <- 0
+
+is_ida <- RC_sev$ClaimAmount >= seuil_bas & RC_sev$ClaimAmount <= seuil_haut
+RC_sev$cout_IDA[is_ida] <- RC_sev$ClaimAmount[is_ida]
+RC_sev$cout_NIDA[!is_ida] <- RC_sev$ClaimAmount[!is_ida]
+nb_IDA  <- sum(RC_sev$cout_IDA != 0, na.rm = TRUE)
+nb_IDA
+```
+
+Soit 7036 contrats forfaits IDA.
+
+```{r}
+par(mfrow = c(1, 2))
+hist(RC_sev$ClaimAmount[RC_sev$ClaimAmount > 50 & RC_sev$ClaimAmount < 10000],
+     main = "Coûts avec montants IRSA-IDA",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     lwd = 2,
+     xlim = c(0, 10000))
+
+hist(RC_sev$cout_NIDA[RC_sev$cout_NIDA > 50 & RC_sev$cout_NIDA < 10000], 
+     main = "Coûts sans montants IRSA-IDA",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     lwd = 2,
+     xlim = c(0, 10000))
+```
+
+Après suppression des sinistres forfaitaires, la distribution perd ses
+pics artificiels et adopte une forme plus lisse et continue. Cette
+nouvelle distribution présente les caractéristiques d'une loi Gamma avec
+une queue lourde (notons qu'on a zoomer sur [0;10000] ). La loi Gamma
+sera donc utiliser pour modéliser les coûts de sinistres.\
+\
+**Prochaines étapes :** La distribution sans IRSA-IDA, bien que plus
+lisse, présente encore des valeurs extrêmes dans sa queue (montants \>
+100000€, voire \> 500000€). Ces sinistres **graves** (potentiellement
+des sinistres corporels graves non forfaitaires, ou des sinistres
+matériels exceptionnels) doivent être traités à part pour deux raisons :
+
+1.  Ils ne suivent pas le même processus générateur que les sinistres
+    attritionnels
+
+2.  Leur modélisation conjointe fausserait l'estimation du coût moyen
+    des petits sinistres
+
+Ainsi, dans la suite de l'analyse, nous allons isoler les sinistres
+graves (ex: au-delà d'un seuil à définir, quantile 99,5%).
+
+### 2.2) Détection de sinistres graves
+
+La détection des sinistres graves se fait que sur les sinistres non IDA.
+
+```{r}
+(thres <- quantile(RC_sev$cout_NIDA, probs = 0.995))
+```
+
+Pour détecter les sinsitres graves, on utilise aussi la fonction moyenne
+des excès(Mean Excess Plot en anglais). Si la tendance devient linéaire
+à partir d'un certain seuil, cela signifie que les grandes valeurs
+suivent une loi de Pareto/GPD.
+
+```{r}
+
+MEF=function(X){ #Mean Excess Function ou FME
+                  n=length(X)
+                  u<<-sort(X)
+                  MFE=NULL
+
+    for ( i in (1:n)){Y<-X[which(X>u[i])]
+    MFE[i]=sum(Y-u[i])/length(Y)}
+
+    plot(u,MFE,panel.first = grid(8,8),type='p',main='MEF')
+    MFE }   
+
+
+# MEF et MRL
+
+par(mfrow=c(1,2))
+Y=MEF(RC_sev$cout_NIDA[RC_sev$cout_NIDA>0])
+u<-sort(RC_sev$cout_NIDA[RC_sev$cout_NIDA>0])
+
+abline(v=44e3,col = "steelblue",lty=2,lwd = 0.5)
+abline(v=35431.5,col = "steelblue",lty=2,lwd = 0.5)
+ord=9120
+plot(u[8900:ord],Y[8900:ord],panel.first = grid(8,8),type='p',main='MEF-ZOOM',xlab='u',ylab='MFE')
+
+abline(v=62e3,col = "steelblue",lty=2,lwd = 0.5)
+abline(v=35431.5,col = "steelblue",lty=2,lwd = 0.5)
+```
+
+```{r}
+par(mfrow = c(1, 2))
+hist(RC_sev$cout_NIDA[RC_sev$cout_NIDA > 1000 & RC_sev$cout_NIDA < 35431.5],
+     main = "Coûts avec seuil 35431.5 ",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     lwd = 2,
+     xlim = c(1000, 35432))
+
+hist(RC_sev$cout_NIDA[RC_sev$cout_NIDA > 1000 & RC_sev$cout_NIDA < 62e3], 
+     main = "Coûts avec seuil 62000",
+     xlab = "Montant du sinistre (€)",
+     ylab = "Fréquence",
+     col = "steelblue",
+     lwd = 2,
+     xlim = c(1000, 62e3))
+```
+
+On garde le seuil : 35431.5
+
+- Cout attritionnels : minimum entre le coût et le seuil. Dans ce cas si
+  un cout est supérier au seuil, le montant sera le seuil.
+
+- cout graves excess : pour les montants supérieures au seuil, elle vaut
+  la différence entre les montants et le seuil.
+
+```{r}
+RC_sev$NIDA_graves_excess <- 0  
+RC_sev$NIDA_attri <- 0
+
+RC_sev$NIDA_attri <- pmin(RC_sev$cout_NIDA, thres)
+
+is_grave <- RC_sev$cout_NIDA > thres
+RC_sev$NIDA_graves_excess[is_grave] <- RC_sev$cout_NIDA[is_grave] - thres
+
+# --- Vérifications ---
+# La somme des deux doit être égale au total NIDA d'origine
+sum(RC_sev$NIDA_attri)
+sum(RC_sev$NIDA_graves_excess)
+
+# Calcul de la prime de pointe (uniquement sur l'excès)
+(prime.cat <- sum(RC_sev$NIDA_graves_excess) / nrow(RC_sev))
+```
+
+### 2.3) Regroupement de modalités
+
+```{r}
+graphSinistre <- function(facteur.risque, expo, reponse, basenb, texte = "Probabilite empirique annualisée d'etre sinistre", niveau, continu = TRUE) 
+{	
+  if (continu == TRUE) { X <- cut(basenb[ ,facteur.risque], niveau, include.lowest = TRUE) }
+  if (continu == FALSE) { X <- as.factor(basenb[ ,facteur.risque]) }
+  E <- basenb[ ,expo]
+  Y <- basenb[ ,reponse]
+  FREQ <- levels(X)
+  moyenne <- variance <- n <- rep(NA, length(FREQ))
+  for (k in 1:length(FREQ)) 
+  {
+    moyenne[k] <- mean( Y[X == FREQ[k]] , na.rm = TRUE)
+    variance[k] <- var( Y[X == FREQ[k]] , na.rm = TRUE)
+    n[k] <- sum(E[X == FREQ[k]], na.rm = TRUE)
+  }
+  w <- barplot(n, names.arg = FREQ, col = "light green", axes = FALSE, 
+               xlim = c(0,1.2*length(FREQ)+.5))
+  mid <- w[ ,1]
+  axis(2, col="light green") ; par(new = TRUE)
+  IC1 <- moyenne + 1.96 / sqrt(n) * sqrt(variance)
+  IC2 <- pmax(moyenne - 1.96 / sqrt(n) * sqrt(variance), 0)
+  moyenneglobale <- mean(Y)
+  plot(mid, moyenne, ylim = range(c(IC1,IC2)), type = "b", col = "red", 
+       axes = FALSE, xlab = facteur.risque, ylab = "", xlim = c(0,1.2*length(FREQ)+.5))
+  segments(mid, IC1, mid, IC2, col = "red")
+  segments(mid-.1, IC1, mid+.1, IC1, col = "red")
+  segments(mid-.1, IC2, mid+.1, IC2, col = "red")
+  
+  points(mid, moyenne, pch = 19, col = "red")
+  axis(4, col="red") ; abline(h = moyenneglobale, lty = 2, col = "red")
+  mtext("Exposition", 2, line = 2, cex = 1.2, col = "light green") 
+  mtext(texte, 4, line = -2, cex = 1.2, col = "red")
+}
+
+# Pour la sévérité,on utilise  une fonction adaptée sans pondération par Exposure
+
+graphCout <- function(facteur.risque, reponse, base, texte, niveau, continu = TRUE)
+ {
+  
+  if (continu && !is.null(niveau)) {
+    X <- cut(base[, facteur.risque], niveau, include.lowest = TRUE)
+  } else {
+    X <- as.factor(base[, facteur.risque])
+  }
+  
+  Y    <- base[, reponse]
+  FREQ <- levels(X)
+  
+  moyenne <- n <- IC1 <- IC2 <- rep(NA, length(FREQ))
+  
+  for (k in 1:length(FREQ)) {
+    vals       <- Y[X == FREQ[k]]
+    n[k]       <- length(vals)
+    moyenne[k] <- mean(vals, na.rm = TRUE)
+    IC1[k]     <- moyenne[k] + 1.96 * sd(vals, na.rm = TRUE) / sqrt(n[k])
+    IC2[k]     <- moyenne[k] - 1.96 * sd(vals, na.rm = TRUE) / sqrt(n[k])
+  }
+  
+  w   <- barplot(n, names.arg = FREQ, col = "lightblue", axes = FALSE)
+  mid <- w[, 1]
+  axis(2, col = "lightblue") ; par(new = TRUE)
+  plot(mid, moyenne, ylim = range(c(IC1, IC2), na.rm = TRUE), type = "b", col = "red",
+       axes = FALSE, xlab = facteur.risque, ylab = "")
+  segments(mid, IC1, mid, IC2, col = "red")
+  axis(4, col = "red")
+  abline(h = mean(Y, na.rm = TRUE), lty = 2, col = "red")
+  mtext("Nb sinistres", 2, line = 2, col = "lightblue")
+  mtext(texte, 4, line = -2, col = "red")
+}
+```
+
+Même coupure "niveau" pour comparer directement avec les graphiques de
+fréquence.
+
+```{r}
+sapply(RC_freq, class)
+```
+
+```{r}
+par(mar=c(4,4,2,2))
+varlist <- c("Power", "CarAge", "DriverAge", "Brand", "Gas", "Region", "Density")
+
+for(v in varlist)
+{
+  if(is.factor(RC_freq[, v]))
+  {  
+    iscontinu <- FALSE
+    niveau <- NULL
+  }else
+  {
+    iscontinu <- TRUE
+    niveau <- quantile(RC_freq[, v], probs=seq(0, 1, length=9))
+  }
+  par(mfrow = c(3, 2))
+  
+  
+  graphSinistre(v, "Exposure", "ClaimNb",    RC_freq, "Fréquence",       niveau, iscontinu)
+graphSinistre(v, "Exposure", "cout_total", RC_freq, "Charge annuelle", niveau, iscontinu)
+
+  graphCout(v, "cout_IDA",           RC_sev, "Montant (IDA)",    niveau, iscontinu)
+  graphCout(v, "NIDA_graves_excess", RC_sev, "Montant (graves)", niveau, iscontinu)
+  graphCout(v, "NIDA_attri",         RC_sev, "Montant (attri)",  niveau, iscontinu)
+}
+
+
+v <- "DriverAge"
+niveauv <- seq(min(RC_freq[, v]), max(RC_freq[, v]), by=5)
+graphSinistre(facteur.risque = v, expo = "Exposure", reponse = "ClaimNb", 
+              texte = "Fréquence", basenb = RC_freq, continu=TRUE, niveau=niveauv)
+
+v <- "CarAge"
+niveauv <- c(seq(min(RC_freq[, v]), 20, by=2), max(RC_freq[, v]))
+graphSinistre(facteur.risque = v, expo = "Exposure", reponse = "ClaimNb", 
+              texte = "Fréquence", basenb = RC_freq, continu=TRUE, niveau=niveauv)
+
+```
+
+![](images/clipboard-4091607123.png){width="591"}
+
+```{r}
+regrouprecode <- function(base, listvar, listlevel)
+{for(i in 1:length(listvar))
+  {if(is.factor(base[, listvar[i]]))
+      levels(base[, listvar[i]]) <- listlevel[[i]]
+    else
+    {base[, listvar[i]] <- cut(base[, listvar[i]], listlevel[[i]])}}
+  base}
+```
+
+```{r}
+newPower <- c("d", "e", "f", "g", "h-i-j", "h-i-j", "h-i-j", 
+              "k-l-m-n-o", "k-l-m-n-o", "k-l-m-n-o", "k-l-m-n-o", "k-l-m-n-o")
+cbind(levels(RC_sev$Power), newPower)
+
+newRegion <- c("PC-NPDC-AQUIT","PDL-BN-HN-LIM","Bretagne","Centre",            
+               "PDL-BN-HN-LIM","IDF","PDL-BN-HN-LIM","PC-NPDC-AQUIT",
+               "PDL-BN-HN-LIM","PC-NPDC-AQUIT")  
+cbind(levels(RC_sev$Region), newRegion)
+
+newBrand <-c("OTHER_GEN","JK", "OTHER_GEN", "GERMAN_PREMIUM", "OTHER_GEN", "RNC", "GERMAN_PREMIUM")
+cbind(levels(RC_sev$Brand), newBrand)
+
+newDrivAge <- c(-Inf, 30, 45, 55, 65, Inf)
+newCarAge <- c(-Inf, 3, 5, 9, 11, Inf)
+newDensity <- c(0, 100, 500, 1000, 5000, Inf)
+
+RC_sev_v2 <- regrouprecode(RC_sev, c("Power","Region", "Brand", "DriverAge", "CarAge", "Density"), 
+list(newPower,newRegion,newBrand, newDrivAge, newCarAge,newDensity)) #
+summary(RC_sev_v2)
+
+RC_freq_v2 <- regrouprecode(RC_freq,c("Power","Region","Brand", "DriverAge","CarAge", "Density"), list(newPower, newRegion, newBrand, newDrivAge, newCarAge, newDensity))
+```
+
+### 2.4) Analyse des correlations entre facteurs de risque
+
+3 Méthodes sont utilisées : la corrélation de Pearson (quantitatif), le
+test du Chi-2 (indépendance qualitative), V de Cramer.
+
+```{r}
+corrplot(cor(RC_sev[, c("ClaimAmount", "ClaimNb", "DriverAge", "CarAge", "Exposure")]))
+
+var.quali <- RC_sev_v2[ ,varlist[varlist != "Exposure"]]
+corr.quali <- matrix(NA, nrow = ncol(var.quali), ncol = ncol(var.quali))
+for (i in 1:nrow(corr.quali)) {
+  for (j in 1:ncol(corr.quali)) {
+    ## On recupere la p-valeur du test d'independance du chi-2 de Pearson (ou le nb de degres de liberte = produit du (nb de modalites-1) pour chacune des 2 variables a l'etude) :
+    ## une petite p-valeur conduit a rejeter l'hypothese d'independance entre les variables (H0).
+    if(i < j)
+      corr.quali[i,j] <- chisq.test(var.quali[ ,i], var.quali[ ,j])$p.value
+    else
+      corr.quali[i,j] <- chisq.test(var.quali[ ,i], var.quali[ ,j])$statistic
+  }
+}
+rownames(corr.quali) <- colnames(corr.quali) <- varlist[varlist != "Exposure"]
+corr.quali
+
+
+var.quanti <- RC_sev_v2[ ,c("ClaimAmount", "ClaimNb")]			# on ne met pas l'exposition car ce n'est pas une covariable a proprement parler
+(corr.quanti.lineaire <- cor(var.quanti, method = c("pearson")))
+
+corrplot.mixed(corr.quanti.lineaire)
+
+
+
+head(RC_sev_v2)
+matrice.Vcramer  <- matrix(NA, (ncol(RC_sev_v2)-1), (ncol(RC_sev_v2)-1)) 
+for (i in 2:ncol(RC_sev_v2)) 
+{
+  for (j in 2:ncol(RC_sev_v2)) 
+  {
+    matrice.Vcramer[i-1,j-1] <- cramer.v(table(RC_sev_v2[ ,i], RC_sev_v2[ ,j]))
+  }
+}
+
+```
+
+L'analyse met en évidence une forte corrélation linéaire entre le nombre
+de sinistres et le coût total (0.81) : C'est logique, plus un assuré a
+de sinistres, plus le coût total cumulé est élevé. De ce fait dans le
+modèle de Prime Pure, on séparera la Fréquence (ClaimNb / Exposure) et
+la Sévérité (ClaimAmount / ClaimNb).
+
+Les tests du Chi-2 révèlent que toutes les variables catégorielles sont
+dépendantes les unes des autres (p-valeurs \< 5%). Cependant, les
+coefficients V de Cramer restent modérés (majoritairement \< 0.30), à
+l'exception du couple Région/Densité (0.36). Cela suggère qu'il n'y a
+pas de redondance absolue entre les variables, mais une vigilance sera
+nécessaire lors de l'étape de sélection de variables pour éviter la
+multicolinéarité dans le GLM final.
+
+### 2.5) Corrections
+
+```{r}
+RC_sev_v2$is_IDA   <- as.integer(RC_sev_v2$cout_IDA > 0)
+RC_sev_v2$is_grave <- as.integer(RC_sev_v2$NIDA_graves_excess > 0)
+RC_sev_v2$is_attri <- as.integer(RC_sev_v2$NIDA_attri > 0 & RC_sev_v2$cout_IDA == 0 & 
+                               RC_sev_v2$NIDA_graves_excess == 0)
+
+# Nombre de sinistres par type et par police
+nb_par_type <- aggregate(
+  cbind(is_IDA, is_grave, is_attri) ~ PolicyID,
+  data = RC_sev_v2,
+  FUN  = sum
+)
+
+colnames(nb_par_type) <- c("PolicyID", "ClaimNb_IDA", 
+                            "ClaimNb_graves", "ClaimNb_attri")
+
+head(nb_par_type)
+
+RC_freq_V3 <- merge(x     = RC_freq_v2,
+                    y     = nb_par_type,
+                    by    = "PolicyID",
+                    all.x = TRUE)
+
+# Remplacer les NA par 0 (polices sans sinistre)
+RC_freq_V3$ClaimNb_IDA[is.na(RC_freq_V3$ClaimNb_IDA)]     <- 0
+RC_freq_V3$ClaimNb_graves[is.na(RC_freq_V3$ClaimNb_graves)] <- 0
+RC_freq_V3$ClaimNb_attri[is.na(RC_freq_V3$ClaimNb_attri)]  <- 0
+
+# Vérification
+cat("Total ClaimNb      :", sum(RC_freq_V3$ClaimNb), "\n")
+cat("Total IDA          :", sum(RC_freq_V3$ClaimNb_IDA), "\n")
+cat("Total graves       :", sum(RC_freq_V3$ClaimNb_graves), "\n")
+cat("Total attri        :", sum(RC_freq_V3$ClaimNb_attri), "\n")
+cat("Somme IDA+grav+att :", sum(RC_freq_V3$ClaimNb_IDA) + 
+                           sum(RC_freq_V3$ClaimNb_graves) + 
+                           sum(RC_freq_V3$ClaimNb_attri), "\n")
+
+
+
+```
+
+```{r}
+cat("Vérification : somme cout_IDA + NIDA_attri + NIDA_graves_excess == ClaimAmount\n")
+diff <- RC_sev_v2$ClaimAmount - (RC_sev_v2$cout_IDA + RC_sev_v2$NIDA_attri + RC_sev_v2$NIDA_graves_excess)
+cat("Différence max :", max(abs(diff)), "\n")  # doit être ~0
+```
+
+## 3. Préparation à la modélisation
+
+### 3.1) Assuré de référence
+
+```{r}
+idCateg <- sapply(RC_freq_V3, class) == "factor"
+sapply(RC_freq_V3, is.ordered)
+idCateg["PolicyID"] <- FALSE
+nameCateg <- colnames(RC_freq_V3)[idCateg]
+refCateg <- sapply(nameCateg, function(v) 
+  names(which.max(table(RC_freq_V3[, v]))))
+data.frame(variable = nameCateg, ref = refCateg)
+
+for (v in nameCateg) 
+  print(levels(RC_freq_V3[ , v]))
+
+RC_sev_V3 <- RC_sev_v2
+
+## Mise a jour de la modalite de reference:
+for (v in nameCateg)
+{
+  RC_sev_V3[ , v] <- relevel(RC_sev_V3[ , v], ref = refCateg[v]) 
+  RC_freq_V3[ , v] <- relevel(RC_freq_V3[ , v], ref = refCateg[v])
+  
+}
+
+idref <- apply(sapply(1:length(nameCateg), function(j)
+  RC_freq_V3[ , nameCateg[j]] == refCateg[nameCateg[j]]), 1, all)
+NROW(RC_freq_V3[idref, ])
+
+
+```
+
+### 3.2) Split Train / Test
+
+```{r}
+set.seed(123)
+
+prop <- 4/5
+n <- NROW(RC_freq_V3)
+id.app <- sample(1:n, n*prop)
+
+train_freq<- RC_freq_V3[id.app, ]
+test_freq <- RC_freq_V3[-id.app, ]  
+
+ID.app <- sort(unique(train_freq$PolicyID))
+
+train_sev <- RC_sev_V3[RC_sev_V3$PolicyID %in% ID.app, ]
+test_sev <- RC_sev_V3[!RC_sev_V3$PolicyID %in% ID.app, ]
+```
+
+Dans la suite de l'analyse, nous allons modéliser séparément la sévérité
+attritionnelle, la sinistralité des graves et la sinistralité des
+IRSA-IDA.
+
+## 4. Modélisation GLM
+
+Dans cette section, nous procédons à la modélisation de la sinistralité
+RC automobile selon une approche **fréquence × coût**, en distinguant
+trois composantes :
+
+- La **sinistralité des écrêtés** (NIDA hors graves)
+
+- Les **sinistres IDA** (inter-compagnies)
+
+- Les **sinistres sur-écrêtés**
+
+Pour chaque composante, un modèle de fréquence et un modèle de sévérité
+seront ajustés, puis sélectionnés via une sélection ascendante (forward
+stepwise) par critère BIC. Lorsque deux familles sont candidates, le
+modèle final sera départagé par AIC, BIC, RMSE et MAE sur le jeu de
+test.
+
+La prime pure sera calculée comme le produit fréquence × coût moyen pour
+chaque composante, puis agrégée.
+
+```{r}
+#scope de la sélection ascendante
+formule_complete <- ~ Power + Brand + Gas + Region + DriverAge + CarAge + Density
+
+```
+
+### 4.1) Fréquences
+
+#### 4.1.1) Fréquence attritionnelle
+
+Compte tenu de la forte proportion de zéros dans la variable
+`ClaimNb_attri` (plus de 96% des polices sans sinistre), nous testons
+deux modèles :Compte tenu de la forte proportion de zéros dans
+`ClaimNb_attri` (plus de 96% des polices sans sinistre), nous testons
+deux modèles : **Poisson** et **Zero-Inflated Poisson (ZIP)**.
+
+```{r}
+nb_sans_attri <- sum(train_freq$ClaimNb_attri == 0, na.rm = TRUE)
+cat("Polices sans sinistres attri :", nb_sans_attri, 
+    "(", round(100 * nb_sans_attri / nrow(train_freq), 2), "%)\n")
+
+# Modèle Poisson complet
+glm_freq_attri <- glm(ClaimNb_attri ~ Power + Brand + Gas + Region +
+                                       DriverAge + CarAge + Density,
+                      offset = log(Exposure),
+                      family = poisson(link = "log"),
+                      data   = train_freq)
+
+# Modèle ZIP complet 
+zip_freq_attri <- zeroinfl(ClaimNb_attri ~ Power + Brand + Gas + Region +
+                                            DriverAge + CarAge + Density |
+                                            Power + Brand + Gas + Region +
+                                            DriverAge + CarAge + Density,
+                           offset = log(Exposure),
+                           dist   = "poisson",
+                           data   = train_freq)
+
+# ── Comparaison AIC + Test de Vuong 
+cat("AIC Poisson :", AIC(glm_freq_attri), "\n")
+cat("AIC ZIP     :", AIC(zip_freq_attri), "\n")
+vuong(glm_freq_attri, zip_freq_attri)
+
+```
+
+Sur les critères AIC et Vuong brut, le ZIP est statistiquement
+supérieur. Cependant, le critère BIC-corrigé qui pénalise davantage la
+complexité ne distingue pas les deux modèles (p = 0.22). Le ZIP double
+le nombre de paramètres (deux équations), ce que le BIC sanctionne. La
+parcimonie et l'interprétabilité sont prioritaires. Nous retenons donc
+le modèle Poisson pour la sélection ascendante.
+
+```{r}
+# ── Sélection ascendante BIC — Poisson 
+glm_freq_attri_null <- glm(ClaimNb_attri ~ 1,
+                            offset = log(Exposure),
+                            family = poisson(link = "log"),
+                            data   = train_freq)
+
+step_freq_attri <- step(glm_freq_attri_null,
+                         direction = "forward",
+                         trace     = TRUE,
+                         k         = log(nrow(train_freq)),
+                         scope     = list(upper = formule_complete))
+
+summary(step_freq_attri)
+cat("AIC — Poisson complet  :", AIC(glm_freq_attri),  "\n")
+cat("AIC — Poisson stepwise :", AIC(step_freq_attri), "\n")
+cat("BIC — Poisson complet  :", BIC(glm_freq_attri),  "\n")
+cat("BIC — Poisson stepwise :", BIC(step_freq_attri), "\n")
+```
+
+- AIC légèrement favorable au modèle complet (69279.98 vs 69314.37)
+
+- BIC nettement en faveur du modèle stepwise (69496.41 vs 69558.4), soit
+  une différence de 62 points
+
+Le test de Vuong (versions raw, AIC-corrigée et BIC-corrigée) confirme
+globalement la préférence pour le modèle parcimonieux, bien que la
+version non corrigée ne détecte pas de différence significative (p ≈
+0,49).
+
+#### 4.1.2) Fréquence IDA
+
+```{r}
+# ── Modèle Poisson complet 
+glm_freq_IDA <- glm(ClaimNb_IDA ~ Power + Brand + Gas + Region +
+                                   DriverAge + CarAge + Density,
+                    offset = log(Exposure),
+                    family = poisson(link = "log"),
+                    data   = train_freq)
+
+# ── Sélection ascendante BIC
+glm_freq_IDA_null <- glm(ClaimNb_IDA ~ 1,
+                          offset = log(Exposure),
+                          family = poisson(link = "log"),
+                          data   = train_freq)
+
+step_freq_IDA <- step(glm_freq_IDA_null,
+                       direction = "forward",
+                       trace     = TRUE,
+                       k         = log(nrow(train_freq)),
+                       scope     = list(upper = formule_complete))
+
+summary(step_freq_IDA)
+cat("AIC — Poisson IDA complet  :", AIC(glm_freq_IDA),  "\n")
+cat("AIC — Poisson IDA stepwise :", AIC(step_freq_IDA), "\n")
+cat("BIC — Poisson IDA complet  :", BIC(glm_freq_IDA),  "\n")
+cat("BIC — Poisson IDA stepwise :", BIC(step_freq_IDA), "\n")
+
+```
+
+Le modèle stepwise retient trois variables : `Density`, `DriverAge` et
+`Gas`.
+
+Les critères d’information confirment à nouveau la supériorité du modèle
+parcimonieux selon le BIC (différence de 108 points). Les effets
+observés sont plus marqués que pour les sinistres attritionnels : Les
+jeunes conducteurs (\< 30 ans) présentent un risque nettement plus
+élevé, la densité de population reste un facteur de risque important et
+le diesel est associé à une fréquence IDA plus élevée.
+
+#### 4.1.3) Fréquence sur-écrêtés
+
+```{r}
+ # Modèle Poisson complet
+glm_freq_grave <- glm(ClaimNb_graves ~ Power + Brand + Gas + Region +
+                                        DriverAge + CarAge + Density,
+                      offset = log(Exposure),
+                      family = poisson(link = "log"),
+                      data   = train_freq)
+
+# Sélection ascendante BIC
+glm_freq_grave_null <- glm(ClaimNb_graves ~ 1,
+                            offset = log(Exposure),
+                            family = poisson(link = "log"),
+                            data   = train_freq)
+
+step_freq_grave <- step(glm_freq_grave_null,
+                         direction = "forward",
+                         trace     = TRUE,
+                         k         = log(nrow(train_freq)),
+                         scope     = list(upper = formule_complete))
+
+summary(step_freq_grave)
+cat("AIC — Poisson Graves complet  :", AIC(glm_freq_grave),  "\n")
+cat("AIC — Poisson Graves stepwise :", AIC(step_freq_grave), "\n")
+cat("BIC — Poisson Graves complet  :", BIC(glm_freq_grave),  "\n")
+cat("BIC — Poisson Graves stepwise :", BIC(step_freq_grave), "\n")
+
+```
+
+Compte tenu de la rareté de l’événement (environ 0,015 % des
+expositions), le modèle de fréquence graves est particulièrement
+instable. Le stepwise selon l’AIC conduit à un **modèle nul** (intercept
+seul).
+
+L’AIC est légèrement meilleur pour le modèle complet, tandis que le BIC
+pénalise très fortement toute ajout de variable. Étant donné la
+criticité des sinistres graves en tarification, nous conservons
+provisoirement **les deux approches** (modèle nul et modèle complet) et
+reporterons l’arbitrage final à l’étape d’évaluation sur données de
+test, en privilégiant la capacité à ne pas sous-estimer le risque sur
+les profils les plus exposés (jeunes conducteurs, véhicules anciens).
+
+### 4.2) Sévérités
+
+### 4.2.1) Sévérité attritionnelle
+
+Le modèle Gamma avec lien logarithmique est le modèle de référence en
+tarification pour modéliser les coûts moyens conditionnels à la
+survenance d'un sinistre. Il est adapté aux distributions de coûts
+positifs et asymétriques à droite.
+
+```{r}
+# Sous-ensemble : sinistres attritionnels uniquement
+train_attri <- train_sev[train_sev$NIDA_attri > 0, ]
+
+# ── Modèle Gamma complet
+glm_sev_attri <- glm(NIDA_attri ~ Power + Brand + Gas + Region +
+                                   DriverAge + CarAge + Density,
+                     family = Gamma(link = "log"),
+                     data   = train_attri)
+
+# ── Sélection ascendante BIC
+glm_sev_attri_null <- glm(NIDA_attri ~ 1,
+                           family = Gamma(link = "log"),
+                           data   = train_attri)
+
+step_sev_attri <- step(glm_sev_attri_null,
+                        direction = "forward",
+                        trace     = TRUE,
+                        k         = log(nrow(train_attri)),
+                        scope     = list(upper = formule_complete))
+
+summary(step_sev_attri)
+cat("AIC — Gamma Attri complet  :", AIC(glm_sev_attri),  "\n")
+cat("AIC — Gamma Attri stepwise :", AIC(step_sev_attri), "\n")
+cat("BIC — Gamma Attri complet  :", BIC(glm_sev_attri),  "\n")
+cat("BIC — Gamma Attri stepwise :", BIC(step_sev_attri), "\n")
+
+```
+
+Le stepwise BIC conduit à un **modèle nul** (intercept seul). L’AIC est
+cependant meilleur pour le modèle complet, indiquant que certaines
+variables (notamment `Brand` et `Density`) apportent un pouvoir
+explicatif, même s’il reste limité. La déviance expliquée n’est que de
+1,3 %, ce qui est typique en modélisation de sévérité : les montants
+individuels sont fortement influencés par des facteurs non observés
+(circonstances de l’accident, comportement des réparateurs, etc.).
+
+Par cohérence avec la démarche adoptée pour les fréquences graves, nous
+conservons **les deux candidats** (Gamma nul et Gamma complet) pour
+l’évaluation finale.
+
+### 4.2.2) Sévérité IDA
+
+Deux familles candidates : **Gamma** et **LogNormale**, toutes deux
+sélectionnées par stepwise BIC puis départagées par RMSE/MAE.
+
+```{r}
+train_IDA <- train_sev[train_sev$cout_IDA > 0, ]
+
+# ── Gamma complet
+glm_sev_IDA <- glm(cout_IDA ~ Power + Brand + Gas + Region +
+                               DriverAge + CarAge + Density,
+                   family = Gamma(link = "log"),
+                   data   = train_IDA)
+
+# ── LogNormale complet
+glm_sev_IDA_ln <- glm(log(cout_IDA) ~ Power + Brand + Gas + Region +
+                                       DriverAge + CarAge + Density,
+                      family = gaussian(link = "identity"),
+                      data   = train_IDA)
+
+glm_sev_IDA_null <- glm(cout_IDA ~ 1,
+                         family = Gamma(link = "log"),
+                         data   = train_IDA)
+
+step_sev_IDA_gamma <- step(glm_sev_IDA_null,
+                            direction = "forward",
+                            trace     = TRUE,
+                            k         = log(nrow(train_IDA)),
+                            scope     = list(upper = formule_complete))
+
+
+glm_sev_IDA_ln_null <- glm(log(cout_IDA) ~ 1,
+                            family = gaussian(link = "identity"),
+                            data   = train_IDA)
+
+step_sev_IDA_ln <- step(glm_sev_IDA_ln_null,
+                         direction = "forward",
+                         trace     = TRUE,
+                         k         = log(nrow(train_IDA)),
+                         scope     = list(upper = formule_complete))
+
+cat("=== Sévérité IDA ===\n")
+cat("AIC — Gamma complet      :", AIC(glm_sev_IDA),        "\n")
+cat("AIC — Gamma stepwise     :", AIC(step_sev_IDA_gamma), "\n")
+cat("AIC — LogNorm complet    :", AIC(glm_sev_IDA_ln),     "\n")
+cat("AIC — LogNorm stepwise   :", AIC(step_sev_IDA_ln),    "\n")
+cat("BIC — Gamma complet      :", BIC(glm_sev_IDA),        "\n")
+cat("BIC — Gamma stepwise     :", BIC(step_sev_IDA_gamma), "\n")
+cat("BIC — LogNorm complet    :", BIC(glm_sev_IDA_ln),     "\n")
+cat("BIC — LogNorm stepwise   :", BIC(step_sev_IDA_ln),    "\n")
+
+```
+
+Les deux familles (Gamma et LogNormale) retiennent les mêmes variables
+par stepwise BIC : **Brand + Gas**, ce qui renforce la cohérence du
+signal. Sur le critère BIC, le modèle **Gamma stepwise** est préférable
+( 58447.15 vs −21 068 n'est pas comparable directement, les AIC étant
+sur des échelles différentes), et c'est lui qui offre le meilleur
+compromis parcimonie/ajustement. On retiendra donc provisoirement le
+**Gamma stepwise (Brand + Gas)**, tout en comparant les RMSE/MAE sur le
+jeu de validation avant de trancher définitivement entre Gamma et
+LogNormale.
+
+### 4.2.3) Sévérité sur-écrêté
+
+```{r}
+train_grave_sev <- train_sev[train_sev$NIDA_graves_excess > 0, ]
+
+# ── Gamma complet 
+glm_sev_grave_gamma <- tryCatch(
+  glm(NIDA_graves_excess ~ Power + Brand + Gas + Region +
+                            DriverAge + CarAge + Density,
+      family = Gamma(link = "log"),
+      data   = train_grave_sev),
+  error = function(e) { cat("Gamma Graves complet : non convergé\n"); NULL }
+)
+
+# ── LogNormale complet
+glm_sev_grave_ln <- glm(log(NIDA_graves_excess) ~ Power + Brand + Gas + Region +
+                                                    DriverAge + CarAge + Density,
+                         family = gaussian(link = "identity"),
+                         data   = train_grave_sev)
+
+# ── Sélection ascendante BIC — Gamma
+glm_sev_grave_gamma_null <- glm(NIDA_graves_excess ~ 1,
+                                 family = Gamma(link = "log"),
+                                 data   = train_grave_sev)
+
+step_sev_grave_gamma <- tryCatch(
+  step(glm_sev_grave_gamma_null,
+       direction = "forward",
+       trace     = TRUE,
+       k         = log(nrow(train_grave_sev)),
+       scope     = list(upper = formule_complete)),
+  error = function(e) { cat("Gamma Graves stepwise : non convergé\n"); NULL }
+)
+
+# ── Sélection ascendante BIC — LogNormale
+glm_sev_grave_ln_null <- glm(log(NIDA_graves_excess) ~ 1,
+                              family = gaussian(link = "identity"),
+                              data   = train_grave_sev)
+
+step_sev_grave_ln <- step(glm_sev_grave_ln_null,
+                           direction = "forward",
+                           trace     = TRUE,
+                           k         = log(nrow(train_grave_sev)),
+                           scope     = list(upper = formule_complete))
+
+cat("=== Sévérité Graves ===\n")
+if (!is.null(step_sev_grave_gamma)) {
+  cat("AIC — Gamma stepwise   :", AIC(step_sev_grave_gamma), "\n")
+  cat("BIC — Gamma stepwise   :", BIC(step_sev_grave_gamma), "\n")
+}
+cat("AIC — LogNorm complet  :", AIC(glm_sev_grave_ln),    "\n")
+cat("AIC — LogNorm stepwise :", AIC(step_sev_grave_ln),   "\n")
+cat("BIC — LogNorm complet  :", BIC(glm_sev_grave_ln),    "\n")
+cat("BIC — LogNorm stepwise :", BIC(step_sev_grave_ln),   "\n")
+
+```
+
+Le modèle Gamma **n'a pas convergé** sur les sinistres graves, ce qui
+est attendu : l'échantillon est très petit (\~50 obs) et les valeurs
+extrêmes d'excès perturbent l'algorithme. Le Gamma est donc à
+**écarter**.\
+On retient la **LogNormale avec intercept seul** pour la sévérité
+graves. Cela signifie que le montant des sinistres graves ne dépend pas
+significativement des caractéristiques du contrat — ce qui peut
+s'expliquer par la faible taille d'échantillon et la nature aléatoire
+des sinistres catastrophiques.
+
+Nous avons donc retenu un modèle **LogNormale avec intercept seul**
+(régression linéaire sur `log(cout)` avec retransformation smearing). Ce
+choix implique que le montant moyen des sinistres graves ne dépend pas,
+dans ce modèle, des caractéristiques du contrat. Cette conclusion doit
+être nuancée : elle résulte en grande partie de la taille très limitée
+de l’échantillon et ne permet pas d’exclure l’existence d’effets réels
+sur certains profils à risque.
+
+### 4.7) Évaluation des modèles
+
+Récapitulatif :
+
+```{r}
+# Tableau de synthèse
+modeles_retenus <- data.frame(
+  Composante        = c("Fréquence attri", "Sévérité attri", 
+                        "Fréquence IDA",  "Sévérité IDA",
+                        "Fréquence graves","Sévérité graves"),
+  Modele            = c("ZIP",     "Gamma", 
+                        "Poisson", "Gamma",
+                        "Poisson", "LogNormale (réduit)"),
+  Variable_cible    = c("ClaimNb_attri",   "NIDA_attri",
+                        "ClaimNb_IDA",     "cout_IDA",
+                        "ClaimNb_graves",  "NIDA_graves_excess"),
+  N_train           = c(nrow(train_freq),  nrow(train_attri),
+                        nrow(train_freq),  nrow(train_IDA),
+                        nrow(train_freq),  nrow(train_grave_sev)),
+  Objet_R           = c("zip_freq_attri",  "glm_sev_attri",
+                        "glm_freq_IDA",    "glm_sev_IDA",
+                        "glm_freq_grave",  "glm_sev_grave_final")
+)
+
+print(modeles_retenus)
+
+```
+
+Performances sur le test set :
+
+#### Fréquences — RMSE & MAE
+
+```{r}
+
+eval_freq <- function(modele_complet, modele_step, y_test, expo_label) {
+  pred_c <- predict(modele_complet, newdata = test_freq, type = "response")
+  pred_s <- predict(modele_step,    newdata = test_freq, type = "response")
+  cat("--- Complet ---\n")
+  cat("RMSE :", rmse(y_test, pred_c), "| MAE :", mae(y_test, pred_c),
+      "| Ratio :", sum(y_test)/sum(pred_c), "\n")
+  cat("--- Stepwise BIC ---\n")
+  cat("RMSE :", rmse(y_test, pred_s), "| MAE :", mae(y_test, pred_s),
+      "| Ratio :", sum(y_test)/sum(pred_s), "\n\n")
+}
+
+cat("=== Fréquence Attritionnelle ===\n")
+eval_freq(glm_freq_attri, step_freq_attri, test_freq$ClaimNb_attri)
+
+cat("=== Fréquence IDA ===\n")
+eval_freq(glm_freq_IDA, step_freq_IDA, test_freq$ClaimNb_IDA)
+
+cat("=== Fréquence Graves ===\n")
+eval_freq(glm_freq_grave, step_freq_grave, test_freq$ClaimNb_graves)
+```
+
+**Attri & IDA** : Les écarts RMSE/MAE entre complet et stepwise sont
+**négligeables** (\<1%). Le modèle complet a un ratio légèrement plus
+proche de 1. Par principe de parcimonie, le **stepwise BIC reste
+défendable**, mais le complet est marginallement meilleur en
+calibration.
+
+**Graves** : Le ratio (\~0.70) indique une **sous-estimation
+systématique de \~30%** pour les deux modèles — attendu vu le faible
+effectif et le modèle nul retenu. Le RMSE favorise légèrement le
+stepwise BIC.
+
+#### Sévérités — RMSE, MAE, Ratio sur jeu de test
+
+```{r}
+test_attri     <- test_sev[test_sev$NIDA_attri > 0, ]
+test_IDA       <- test_sev[test_sev$cout_IDA > 0, ]
+test_grave_sev <- test_sev[test_sev$NIDA_graves_excess > 0, ]
+
+# ── Sévérité Attritionnelle
+pred_sev_attri_c <- predict(glm_sev_attri,  newdata = test_attri, type = "response")
+pred_sev_attri_s <- predict(step_sev_attri, newdata = test_attri, type = "response")
+
+cat("=== Sévérité Attritionnelle (Gamma) ===\n")
+cat("-- Complet --\n")
+cat("RMSE :", rmse(test_attri$NIDA_attri, pred_sev_attri_c),
+    "| MAE :", mae(test_attri$NIDA_attri, pred_sev_attri_c),
+    "| Ratio :", mean(test_attri$NIDA_attri)/mean(pred_sev_attri_c), "\n")
+cat("-- Stepwise BIC --\n")
+cat("RMSE :", rmse(test_attri$NIDA_attri, pred_sev_attri_s),
+    "| MAE :", mae(test_attri$NIDA_attri, pred_sev_attri_s),
+    "| Ratio :", mean(test_attri$NIDA_attri)/mean(pred_sev_attri_s), "\n\n")
+
+# ── Sévérité IDA
+pred_sev_IDA_gamma_s <- predict(step_sev_IDA_gamma,
+                                 newdata = test_IDA, type = "response")
+pred_sev_IDA_ln_s    <- exp(predict(step_sev_IDA_ln,
+                                     newdata = test_IDA, type = "response"))
+
+cat("=== Sévérité IDA ===\n")
+cat("-- Gamma stepwise BIC --\n")
+cat("RMSE :", rmse(test_IDA$cout_IDA, pred_sev_IDA_gamma_s),
+    "| MAE :", mae(test_IDA$cout_IDA, pred_sev_IDA_gamma_s),
+    "| Ratio :", mean(test_IDA$cout_IDA)/mean(pred_sev_IDA_gamma_s), "\n")
+cat("-- LogNormale stepwise BIC --\n")
+cat("RMSE :", rmse(test_IDA$cout_IDA, pred_sev_IDA_ln_s),
+    "| MAE :", mae(test_IDA$cout_IDA, pred_sev_IDA_ln_s),
+    "| Ratio :", mean(test_IDA$cout_IDA)/mean(pred_sev_IDA_ln_s), "\n\n")
+
+# ── Sévérité Graves
+pred_sev_grave_ln_s <- exp(predict(step_sev_grave_ln,
+                                    newdata = test_grave_sev, type = "response"))
+
+cat("=== Sévérité Graves ===\n")
+if (!is.null(step_sev_grave_gamma)) {
+  pred_sev_grave_gamma_s <- predict(step_sev_grave_gamma,
+                                     newdata = test_grave_sev, type = "response")
+  cat("-- Gamma stepwise BIC --\n")
+  cat("RMSE :", rmse(test_grave_sev$NIDA_graves_excess, pred_sev_grave_gamma_s),
+      "| MAE :", mae(test_grave_sev$NIDA_graves_excess, pred_sev_grave_gamma_s),
+      "| Ratio :", mean(test_grave_sev$NIDA_graves_excess)/mean(pred_sev_grave_gamma_s), "\n")
+}
+cat("-- LogNormale stepwise BIC --\n")
+cat("RMSE :", rmse(test_grave_sev$NIDA_graves_excess, pred_sev_grave_ln_s),
+    "| MAE :", mae(test_grave_sev$NIDA_graves_excess, pred_sev_grave_ln_s),
+    "| Ratio :", mean(test_grave_sev$NIDA_graves_excess)/mean(pred_sev_grave_ln_s), "\n\n")
+
+```
+
+Attri : Écarts négligeables. Le ratio \~0.915 indique une légère
+sous-estimation systématique des deux modèles. Stepwise BIC légèrement
+meilleur en MAE → stepwise BIC retenu.
+
+IDA : Les deux modèles sont quasi-identiques. Le Gamma stepwise est
+retenu (ratio = 1.000014, quasi-parfait).
+
+Graves : Situation difficile à trancher :
+
+- Gamma : RMSE très élevé, ratio = 0.38 → sous-estime massivement
+
+- LogNormale : meilleur RMSE/MAE, mais ratio = 1.30 → surestime de 30%
+
+> La LogNormale est préférable en RMSE/MAE mais surestime. Pour la
+> tarification, sur-estimer les sinistres graves est moins dangereux que
+> sous-estimer → LogNormale retenue avec mise en garde.
+
+#### Modèles finaux retenus
+
+![](images/clipboard-527376844.png)
+
+```{r}
+freq_attri_final   <- step_freq_attri      
+freq_IDA_final     <- step_freq_IDA        
+freq_grave_final   <- step_freq_grave      
+sev_attri_final    <- step_sev_attri       
+sev_IDA_final    <- step_sev_IDA_gamma
+sev_grave_final  <- step_sev_grave_ln
+
+```
+
+### 4.8) Prime pure finale
+
+![](images/clipboard-1776903505.png)
+
+![](images/clipboard-476048187.png)
+
+```{r}
+
+pred_freq_attri  <- predict(step_freq_attri,  newdata = test_freq, type = "response")
+pred_freq_IDA    <- predict(step_freq_IDA,    newdata = test_freq, type = "response")
+pred_freq_graves <- rep(
+  exp(coef(step_freq_grave)[["(Intercept)"]]) * test_freq$Exposure,
+  length.out = nrow(test_freq))
+
+pred_sev_attri <- predict(step_sev_attri, newdata = test_freq, type = "response")
+
+
+pred_sev_IDA <- predict(step_sev_IDA_gamma, newdata = test_freq, type = "response")
+
+# Graves : LogNormale stepwise (intercept seul)
+# Modèle lm sur log(Y) → retransformation avec correction biais
+#sigma_graves    <- sqrt(summary(step_sev_grave_ln)$dispersion)
+sigma_graves    <- sqrt(summary(step_sev_grave_ln)$dispersion)
+
+pred_sev_graves <- exp(
+  predict(step_sev_grave_ln, newdata = test_freq) + 0.5 * sigma_graves^2
+)
+
+prime_pure_glm <- pred_freq_attri  * pred_sev_attri +
+                  pred_freq_IDA    * pred_sev_IDA   +
+                  pred_freq_graves * pred_sev_graves
+
+test_freq$prime_pure_glm <- prime_pure_glm
+
+
+cat("=== Prime Pure GLM ===\n")
+cat("Moyenne  :", mean(prime_pure_glm), "\n")
+cat("Médiane  :", median(prime_pure_glm), "\n")
+cat("Min      :", min(prime_pure_glm), "\n")
+cat("Max      :", max(prime_pure_glm), "\n")
+cat("Std      :", sd(prime_pure_glm), "\n")
+
+```
+
+```{r}
+# Comparer prime pure GLM vs prime observée sur le test
+prime_observee <- test_freq$cout_total
+
+cat("Prime observée moyenne :", mean(prime_observee, na.rm=TRUE), "\n")
+cat("Prime GLM moyenne      :", mean(test_freq$prime_pure_glm),   "\n")
+cat("Ratio                  :", mean(prime_observee, na.rm=TRUE) / 
+                                mean(test_freq$prime_pure_glm),   "\n")
+
+
+hist(test_freq$prime_pure_glm, breaks=50, main="Distribution Prime Pure GLM")
+
+```
+
+Courbe de lorenz et indice de gini :
+
+```{r}
+lorenz_gini <- function(pred, obs, var_name = "Variable") {
+  
+  df <- data.frame(pred = pred, obs = obs)
+  df <- df[order(df$pred), ]
+  
+  n <- nrow(df)
+  df$cum_pred <- cumsum(df$pred) / sum(df$pred)
+  df$cum_obs  <- cumsum(df$obs)  / sum(df$obs)
+  df$cum_pop  <- (1:n) / n
+  
+
+  gini <- 1 - 2 * sum((df$cum_obs[-1] + df$cum_obs[-n]) / 2 * diff(df$cum_pop))
+  
+  cat("=== Indice de Gini (", var_name, ") ===\n")
+  cat("Gini :", round(gini, 4), "\n\n")
+  
+  
+  plot(df$cum_pop, df$cum_obs, type = "l", col = "steelblue", lwd = 2,
+       xlab = "Fraction population (triée par prime GLM croissante)",
+       ylab = "Fraction sinistres observés cumulés",
+       main = paste("Courbe de Lorenz —", var_name))
+  lines(df$cum_pop, df$cum_pred, col = "firebrick", lwd = 2, lty = 2)
+  abline(0, 1, col = "gray50", lty = 3)
+  legend("topleft", 
+         legend = c("Observé", "Prédit GLM", "Égalité parfaite"),
+         col    = c("steelblue", "firebrick", "gray50"),
+         lty    = c(1, 2, 3), lwd = 2)
+  text(0.7, 0.2, paste("Gini =", round(gini, 4)), cex = 1.2, col = "black")
+  
+  return(gini)
+}
+
+
+df_age <- data.frame(
+  driverAge      = test_freq$DriverAge,
+  prime_glm      = test_freq$prime_pure_glm,
+  prime_observee = test_freq$cout_total)
+
+
+gini_global <- lorenz_gini(
+  pred     = df_age$prime_glm,
+  obs      = df_age$prime_observee,
+  var_name = "driverAge (tri par prime GLM)")
+```
+
+**Gini = 0.1655 — Le modèle discrimine dans le bon sens**
+
+La courbe observée (bleue) se situe en dessous de la diagonale, ce qui
+confirme que le modèle trie correctement les risques : les assurés
+classés comme peu risqués (faible prime GLM) génèrent effectivement
+moins de sinistres que ceux classés comme très risqués.
+
+Un Gini de 0.1655 indique un pouvoir discriminant modéré mais cohérent.
+À titre de comparaison, un Gini entre 0.15 et 0.30 est typique pour un
+modèle de tarification auto en assurance IARD.
+
+**Observations complémentaires :**
+
+- La courbe observée reste proche de la diagonale sur la partie gauche
+  (0–0.5), ce qui suggère que le modèle discrimine mieux les hauts
+  risques que les bas risques
+
+- Le "saut" visible vers 0.5–0.6 correspond probablement à un seuil
+  d'âge où la sinistralité augmente fortement
+
+- La courbe prédite (rouge) est plus lisse et plus convexe que
+  l'observée, ce qui est attendu : le modèle lisse les fluctuations
+  aléatoires individuelles
+
+**Le double lift chart** permettra de préciser sur quels déciles de
+prime le modèle sur ou sous-estime la sinistralité réelle.
+
+```{r}
+
+df_age$decile <- as.integer(cut(df_age$prime_glm, 
+                                 breaks = quantile(df_age$prime_glm, probs = seq(0, 1, 0.1)),
+                                 include.lowest = TRUE, labels = FALSE))
+
+moy_pred <- tapply(df_age$prime_glm,      df_age$decile, mean)
+moy_obs  <- tapply(df_age$prime_observee, df_age$decile, mean)
+n_dec    <- tapply(df_age$prime_glm,      df_age$decile, length)
+
+lift <- data.frame(
+  decile   = 1:10,
+  moy_pred = as.numeric(moy_pred),
+  moy_obs  = as.numeric(moy_obs),
+  n        = as.numeric(n_dec)
+)
+
+print(lift)
+
+plot(lift$decile, lift$moy_pred, type = "b", col = "firebrick", lwd = 2, pch = 16,
+     ylim = range(c(lift$moy_pred, lift$moy_obs)),
+     xlab = "Décile de prime prédite", ylab = "Prime moyenne",
+     main = "Double Lift Chart — Prime GLM vs Observée",
+     xaxt = "n")
+axis(1, at = 1:10)
+lines(lift$decile, lift$moy_obs, type = "b", col = "steelblue", lwd = 2, pch = 17)
+legend("topleft", 
+       legend = c("GLM prédit", "Observé"),
+       col    = c("firebrick", "steelblue"),
+       lty = 1, pch = c(16, 17), lwd = 2)
+abline(h = mean(df_age$prime_observee), lty = 3, col = "gray50")
+text(9, mean(df_age$prime_observee) * 1.02, "Moy. observée", col = "gray50", cex = 0.8)
+
+```
+
+Le modèle capte bien la hiérarchie des risques sur la partie basse (d'où
+le Gini positif de 0.1655). Mais il exagère la pente pour les profils à
+risque élevé, probablement parce que les sinistres graves (NIDA excess)
+sont rares et très variables — le modèle les anticipe mais ils ne se
+matérialisent pas systématiquement sur le jeu de test. La ligne de
+moyenne observée (\~71€) confirme la sous-calibration globale du modèle
+(ratio 0.61)
+
+Le double lift chart est donc plus nuancé que le Gini seul : le modèle
+discrimine.
+
+## 5) Prime pure par une méthode de Machine learning
+
+Le XGBoost est particulièrement adapté à la tarification automobile car
+il capture les **interactions complexes** entre variables (ex: âge
+conducteur × puissance véhicule) que le GLM ne peut modéliser sans
+spécification manuelle, tout en supportant nativement les
+**distributions Poisson et Gamma** utilisées en actuariat.
+
+Comme pour le GLM, on décompose la prime pure en **3 composantes** :
+
+Prime pure=Freq_attri​×Sev_attri​+Freq_IDA​×Sev_IDA​+Freq_graves​×Sev_graves​
+
+Pour cette modélisation on partira des données traités dont les
+modalités des variables ne sont pas regroupés :
+
+```{r}
+RC_sev_XGB<- RC_sev
+RC_sev_XGB$is_IDA   <- as.integer(RC_sev_XGB$cout_IDA > 0)
+RC_sev_XGB$is_grave <- as.integer(RC_sev_XGB$NIDA_graves_excess > 0)
+RC_sev_XGB$is_attri <- as.integer(RC_sev_XGB$NIDA_attri > 0 & RC_sev_XGB$cout_IDA == 0 & 
+                               RC_sev_XGB$NIDA_graves_excess == 0)
+
+# Nombre de sinistres par type et par police
+nb_par_type <- aggregate(
+  cbind(is_IDA, is_grave, is_attri) ~ PolicyID,
+  data = RC_sev_XGB,
+  FUN  = sum
+)
+
+colnames(nb_par_type) <- c("PolicyID", "ClaimNb_IDA", 
+                            "ClaimNb_graves", "ClaimNb_attri")
+
+head(nb_par_type)
+
+RC_freq_XGB<- merge(x     = RC_freq,
+                    y     = nb_par_type,
+                    by    = "PolicyID",
+                    all.x = TRUE)
+
+# Remplacer les NA par 0 (polices sans sinistre)
+RC_freq_XGB$ClaimNb_IDA[is.na(RC_freq_XGB$ClaimNb_IDA)]     <- 0
+RC_freq_XGB$ClaimNb_graves[is.na(RC_freq_XGB$ClaimNb_graves)] <- 0
+RC_freq_XGB$ClaimNb_attri[is.na(RC_freq_XGB$ClaimNb_attri)]  <- 0
+
+# Vérification
+cat("Total ClaimNb      :", sum(RC_freq_XGB$ClaimNb), "\n")
+cat("Total IDA          :", sum(RC_freq_XGB$ClaimNb_IDA), "\n")
+cat("Total graves       :", sum(RC_freq_XGB$ClaimNb_graves), "\n")
+cat("Total attri        :", sum(RC_freq_XGB$ClaimNb_attri), "\n")
+cat("Somme IDA+grav+att :", sum(RC_freq_XGB$ClaimNb_IDA) + 
+                           sum(RC_freq_XGB$ClaimNb_graves) + 
+                           sum(RC_freq_XGB$ClaimNb_attri), "\n")
+
+set.seed(42)
+
+prop <- 4/5
+n <- NROW(RC_freq_XGB)
+id.app <- sample(1:n, n*prop)
+
+train_freq_XGB<- RC_freq_XGB[id.app, ]
+test_freq_XGB <- RC_freq_XGB[-id.app, ]  
+
+ID.app <- sort(unique(train_freq_XGB$PolicyID))
+
+train_sev_XGB <- RC_sev_XGB[RC_sev_XGB$PolicyID %in% ID.app, ]
+test_sev_XGB <- RC_sev_XGB[!RC_sev_XGB$PolicyID %in% ID.app, ]
+```
+
+```{r}
+#install.packages("xgboost")
+library(xgboost)
+
+# ══════════════════════════════════════════════════════════════════
+# PRÉPARATION — Agrégation des coûts par police
+# ══════════════════════════════════════════════════════════════════
+# Agrégation train
+sev_agg_train <- aggregate(
+  cbind(cout_attri  = NIDA_attri,
+        cout_IDA    = cout_IDA,
+        cout_graves = NIDA_graves_excess) ~ PolicyID,
+  data = train_sev_XGB,
+  FUN  = sum,
+  na.action = na.pass
+)
+
+# Jointure avec train_freq
+train_full <- merge(train_freq_XGB, sev_agg_train, by = "PolicyID", all.x = TRUE)
+train_full$cout_attri  <- ifelse(is.na(train_full$cout_attri),  0, train_full$cout_attri)
+train_full$cout_IDA    <- ifelse(is.na(train_full$cout_IDA),    0, train_full$cout_IDA)
+train_full$cout_graves <- ifelse(is.na(train_full$cout_graves), 0, train_full$cout_graves)
+
+# Agrégation test
+sev_agg_test <- aggregate(
+  cbind(cout_attri  = NIDA_attri,
+        cout_IDA    = cout_IDA,
+        cout_graves = NIDA_graves_excess) ~ PolicyID,
+  data = test_sev_XGB,
+  FUN  = sum,
+  na.action = na.pass
+)
+
+# Jointure avec test_freq
+test_full <- merge(test_freq_XGB, sev_agg_test, by = "PolicyID", all.x = TRUE)
+test_full$cout_attri  <- ifelse(is.na(test_full$cout_attri),  0, test_full$cout_attri)
+test_full$cout_IDA    <- ifelse(is.na(test_full$cout_IDA),    0, test_full$cout_IDA)
+test_full$cout_graves <- ifelse(is.na(test_full$cout_graves), 0, test_full$cout_graves)
+
+
+cat("Dimensions train_full :", nrow(train_full), "\n")
+cat("Dimensions test_full  :", nrow(test_full),  "\n")
+
+# ══════════════════════════════════════════════════════════════════
+# ENCODAGE
+# ══════════════════════════════════════════════════════════════════
+features <- c("Power", "CarAge", "DriverAge", "Brand", "Gas", "Region", "Density")
+
+encode_matrix <- function(df, features) {
+  df_enc <- df[, features, drop = FALSE]
+  df_enc <- data.frame(lapply(df_enc, function(x) {
+    if (is.factor(x) | is.character(x)) as.numeric(as.factor(x)) else x
+  }))
+  as.matrix(df_enc)
+}
+
+X_train <- encode_matrix(train_full, features)
+X_test  <- encode_matrix(test_full,  features)
+
+# ══════════════════════════════════════════════════════════════════
+# PARAMÈTRES COMMUNS
+# ══════════════════════════════════════════════════════════════════
+params_freq <- list(
+  objective        = "count:poisson",
+  eta              = 0.05,
+  max_depth        = 4,
+  min_child_weight = 10,
+  subsample        = 0.8,
+  colsample_bytree = 0.8,
+  eval_metric      = "poisson-nloglik"
+)
+
+params_sev <- list(
+  objective        = "reg:gamma",
+  eta              = 0.05,
+  max_depth        = 4,
+  min_child_weight = 10,
+  subsample        = 0.8,
+  colsample_bytree = 0.8,
+  eval_metric      = "gamma-nloglik"
+)
+get_best_iter <- function(cv_result) {
+  iter <- cv_result$best_iteration
+  if (is.null(iter) || length(iter) == 0) {
+    iter <- nrow(cv_result$evaluation_log)
+  }
+  return(iter)
+}
+
+# ══════════════════════════════════════════════════════════════════
+# 1) FRÉQUENCE ATTRITIONNELLE
+# ══════════════════════════════════════════════════════════════════
+dtrain_freq_attri <- xgb.DMatrix(
+  data   = X_train,
+  label  = train_full$ClaimNb_attri,
+  weight = train_full$Exposure
+)
+
+set.seed(42)
+cv_freq_attri <- xgb.cv(
+  params = params_freq, data = dtrain_freq_attri,
+  nrounds = 500, nfold = 5,
+  early_stopping_rounds = 30, verbose = 0
+)
+cat("Fréq attri — best nrounds:", cv_freq_attri$best_iteration, "\n")
+
+best_iter_attri <- nrow(cv_freq_attri$evaluation_log)
+cat("best_iter_attri retenu :", best_iter_attri, "\n")
+
+
+gbm_freq_attri <- xgb.train(params = params_freq, data = dtrain_freq_attri,
+                             nrounds = get_best_iter(cv_freq_attri), verbose = 0)
+
+pred_freq_attri_XGB <- predict(gbm_freq_attri, xgb.DMatrix(X_test)) * test_full$Exposure
+
+# ══════════════════════════════════════════════════════════════════
+# 2) FRÉQUENCE IDA
+# ══════════════════════════════════════════════════════════════════
+dtrain_freq_IDA <- xgb.DMatrix(
+  data   = X_train,
+  label  = train_full$ClaimNb_IDA,
+  weight = train_full$Exposure
+)
+
+set.seed(42)
+cv_freq_IDA <- xgb.cv(
+  params = params_freq, data = dtrain_freq_IDA,
+  nrounds = 500, nfold = 5,
+  early_stopping_rounds = 30, verbose = 0
+)
+cat("Fréq IDA — best nrounds:", cv_freq_IDA$best_iteration, "\n")
+
+gbm_freq_IDA   <- xgb.train(params = params_freq, data = dtrain_freq_IDA,
+                             nrounds = get_best_iter(cv_freq_IDA),   verbose = 0)
+
+pred_freq_IDA_XGB <- predict(gbm_freq_IDA, xgb.DMatrix(X_test)) * test_full$Exposure
+
+# ══════════════════════════════════════════════════════════════════
+# 3) FRÉQUENCE GRAVES
+# ══════════════════════════════════════════════════════════════════
+dtrain_freq_graves <- xgb.DMatrix(
+  data   = X_train,
+  label  = train_full$ClaimNb_graves,
+  weight = train_full$Exposure
+)
+
+set.seed(42)
+cv_freq_graves <- xgb.cv(
+  params = params_freq, data = dtrain_freq_graves,
+  nrounds = 500, nfold = 5,
+  early_stopping_rounds = 30, verbose = 0
+)
+cat("Fréq graves — best nrounds:", cv_freq_graves$best_iteration, "\n")
+
+gbm_freq_graves <- xgb.train(params = params_freq, data = dtrain_freq_graves,
+                              nrounds = get_best_iter(cv_freq_graves), verbose = 0)
+
+pred_freq_graves_XGB <- predict(gbm_freq_graves, xgb.DMatrix(X_test)) * test_full$Exposure
+
+# ══════════════════════════════════════════════════════════════════
+# 4) SÉVÉRITÉ ATTRITIONNELLE
+# ══════════════════════════════════════════════════════════════════
+train_sev_attri <- train_full[train_full$ClaimNb_attri > 0 & train_full$cout_attri > 0, ]
+X_train_sev_attri <- encode_matrix(train_sev_attri, features)
+
+dtrain_sev_attri <- xgb.DMatrix(
+  data  = X_train_sev_attri,
+  label = train_sev_attri$cout_attri / train_sev_attri$ClaimNb_attri
+)
+
+set.seed(42)
+cv_sev_attri <- xgb.cv(
+  params = params_sev, data = dtrain_sev_attri,
+  nrounds = 500, nfold = 5,
+  early_stopping_rounds = 30, verbose = 0
+)
+cat("Sév attri — best nrounds:", cv_sev_attri$best_iteration, "\n")
+
+gbm_sev_attri <- xgb.train(params = params_sev, data = dtrain_sev_attri,
+                            nrounds = get_best_iter(cv_sev_attri), verbose = 0)
+
+pred_sev_attri_XGB <- predict(gbm_sev_attri, xgb.DMatrix(X_test))
+
+# ══════════════════════════════════════════════════════════════════
+# 5) SÉVÉRITÉ IDA
+# ══════════════════════════════════════════════════════════════════
+train_sev_IDA <- train_full[train_full$ClaimNb_IDA > 0 & train_full$cout_IDA > 0, ]
+X_train_sev_IDA <- encode_matrix(train_sev_IDA, features)
+
+dtrain_sev_IDA <- xgb.DMatrix(
+  data  = X_train_sev_IDA,
+  label = train_sev_IDA$cout_IDA / train_sev_IDA$ClaimNb_IDA
+)
+
+set.seed(42)
+cv_sev_IDA <- xgb.cv(
+  params = params_sev, data = dtrain_sev_IDA,
+  nrounds = 500, nfold = 5,
+  early_stopping_rounds = 30, verbose = 0
+)
+cat("Sév IDA — best nrounds:", cv_sev_IDA$best_iteration, "\n")
+
+gbm_sev_IDA <- xgb.train(params = params_sev, data = dtrain_sev_IDA,
+                          nrounds = get_best_iter(cv_sev_IDA), verbose = 0)
+
+
+pred_sev_IDA_XGB <- predict(gbm_sev_IDA, xgb.DMatrix(X_test))
+
+# ══════════════════════════════════════════════════════════════════
+# 6) SÉVÉRITÉ GRAVES
+# ══════════════════════════════════════════════════════════════════
+train_sev_graves <- train_full[train_full$ClaimNb_graves > 0 & train_full$cout_graves > 0, ]
+X_train_sev_graves <- encode_matrix(train_sev_graves, features)
+
+dtrain_sev_graves <- xgb.DMatrix(
+  data  = X_train_sev_graves,
+  label = train_sev_graves$cout_graves / train_sev_graves$ClaimNb_graves
+)
+
+set.seed(42)
+cv_sev_graves <- xgb.cv(
+  params = params_sev, data = dtrain_sev_graves,
+  nrounds = 500, nfold = 5,
+  early_stopping_rounds = 30, verbose = 0
+)
+cat("Sév graves — best nrounds:", cv_sev_graves$best_iteration, "\n")
+
+gbm_sev_graves <- xgb.train(params = params_sev, data = dtrain_sev_graves,
+                             nrounds = get_best_iter(cv_sev_graves), verbose = 0)
+
+pred_sev_graves_XGB <- predict(gbm_sev_graves, xgb.DMatrix(X_test))
+
+# ══════════════════════════════════════════════════════════════════
+# 7) PRIME PURE GBM — corrigée
+# ══════════════════════════════════════════════════════════════════
+
+# pred_freq_*_XGB est déjà multiplié par Exposure → nombre de sinistres attendus
+# pred_sev_*_XGB est un coût moyen par sinistre
+# → produit = coût total attendu par police
+# → diviser par Exposure pour obtenir une prime pure par année
+
+prime_pure_XGB_total <- pred_freq_attri_XGB  * pred_sev_attri_XGB +
+                        pred_freq_IDA_XGB    * pred_sev_IDA_XGB   +
+                        pred_freq_graves_XGB * pred_sev_graves_XGB
+
+# Prime pure annualisée (par unité d'exposition)
+prime_pure_XGB <- prime_pure_XGB_total / test_full$Exposure
+
+test_full$prime_observee <- (test_full$cout_attri + 
+                             test_full$cout_IDA + 
+                             test_full$cout_graves) /test_full$Exposure
+test_full$prime_pure_XGB <- prime_pure_XGB
+
+cat("\n=== Calibration Prime Pure GBM ===\n")
+cat("Moyenne prédite  :", round(mean(prime_pure_XGB), 2), "\n")
+cat("Moyenne observée :", round(mean(test_full$prime_observee), 2), "\n")
+cat("Ratio            :", round(mean(test_full$cout_total) / mean(prime_pure_XGB), 4), "\n")
+
+
+```
+
+Le ratio est 0.86 — le modèle **surestime légèrement**. Appliquez la
+recalibration :
+
+```{r}
+# Recalibration sur train
+pred_train_attri  <- predict(gbm_freq_attri,  xgb.DMatrix(X_train)) * train_full$Exposure * predict(gbm_sev_attri,  xgb.DMatrix(X_train))
+pred_train_IDA    <- predict(gbm_freq_IDA,    xgb.DMatrix(X_train)) * train_full$Exposure * predict(gbm_sev_IDA,    xgb.DMatrix(X_train))
+pred_train_graves <- predict(gbm_freq_graves, xgb.DMatrix(X_train)) * train_full$Exposure * predict(gbm_sev_graves, xgb.DMatrix(X_train))
+
+pred_train_pp <- (pred_train_attri + pred_train_IDA + pred_train_graves) / train_full$Exposure
+
+train_full$prime_observee <- (train_full$cout_total) / train_full$Exposure
+
+calib_factor <- sum(train_full$cout_attri + train_full$cout_IDA + train_full$cout_graves) /
+                sum(pred_train_attri + pred_train_IDA + pred_train_graves)
+cat("Facteur recalibration :", round(calib_factor, 4), "\n")
+
+# Appliquer sur le test
+prime_pure_XGB_calib <- prime_pure_XGB * calib_factor
+test_full$prime_pure_XGB <- prime_pure_XGB_calib
+
+cat("\n=== Après recalibration ===\n")
+cat("Moyenne prédite  :", round(mean(prime_pure_XGB_calib), 2), "\n")
+cat("Ratio            :", round(mean(test_full$prime_observee) / mean(prime_pure_XGB_calib), 4), "\n")
+ratio_test <- sum(test_full$cout_attri + test_full$cout_IDA + test_full$cout_graves) /
+              sum(prime_pure_XGB_calib * test_full$Exposure)
+cat("Ratio test (sum/sum) :", round(ratio_test, 4), "\n")
+
+```
+
+```{r}
+calibration_globale <- data.frame(
+  Prime_obs   = sum(test_full$cout_attri + test_full$cout_IDA + test_full$cout_graves) / sum(test_full$Exposure),
+  Prime_pred  = sum(prime_pure_XGB_calib * test_full$Exposure) / sum(test_full$Exposure),
+  Ratio       = sum(test_full$cout_attri + test_full$cout_IDA + test_full$cout_graves) /
+                sum(prime_pure_XGB_calib * test_full$Exposure)
+)
+print(calibration_globale)
+```
+
+## 6) Comparaison
+
+CALIBRATION GLOBALE
+
+```{r}
+cout_obs <- test_freq$cout_total
+expo     <- test_freq$Exposure
+
+
+ratio_glm <- sum(cout_obs, na.rm = TRUE) / sum(prime_pure_glm * expo, na.rm = TRUE)
+ratio_XGB <- sum(cout_obs, na.rm = TRUE) / sum(prime_pure_XGB_calib * expo, na.rm = TRUE)
+
+comparaison <- data.frame(
+  Modele     = c("Observé", "GLM", "XGBoost"),
+  Prime_moy  = c(
+    sum(cout_obs, na.rm = TRUE) / sum(expo, na.rm = TRUE),
+    sum(prime_pure_glm * expo, na.rm = TRUE) / sum(expo, na.rm = TRUE),
+    sum(prime_pure_XGB_calib * expo, na.rm = TRUE) / sum(expo, na.rm = TRUE)
+  ),
+  Ratio      = c(1.0000, round(ratio_glm, 4), round(ratio_XGB, 4))
+)
+
+# Affichage propre
+print(comparaison)
+
+```
+
+#### RMSE ET MAE :
+
+```{r}
+mae_xgb  <- mean(abs(test_full$prime_pure_XGB - test_full$prime_observee))
+rmse_xgb <- sqrt(mean((test_full$prime_pure_XGB - test_full$prime_observee)^2))
+
+cat("=== Métriques XGBoost ===\n")
+cat("MAE  :", round(mae_xgb,  2), "\n")
+cat("RMSE :", round(rmse_xgb, 2), "\n")
+
+# Comparaison avec GLM 
+mae_glm  <- mean(abs(test_freq$prime_pure_glm - test_full$prime_observee))
+rmse_glm <- sqrt(mean((test_freq$prime_pure_glm - test_full$prime_observee)^2))
+
+cat("\n=== Comparaison GLM vs XGBoost ===\n")
+data.frame(
+  Modele = c("GLM", "XGBoost"),
+  MAE    = round(c(mae_glm,  mae_xgb),  2),
+  RMSE   = round(c(rmse_glm, rmse_xgb), 2)
+)
+```
+
+GINI NORMALISÉ
+
+```{r}
+
+gini_norm <- function(pred, cout, expo) {
+  df       <- data.frame(pred, cout, expo)[order(pred), ]
+  cum_expo <- cumsum(df$expo) / sum(df$expo)
+  cum_cout <- cumsum(df$cout) / sum(df$cout)
+  auc      <- sum(diff(cum_expo) * (head(cum_cout, -1) + tail(cum_cout, -1)) / 2)
+  gini     <- 2 * auc - 1
+  return(round(gini, 4))
+}
+
+cat("Gini GLM     :", gini_norm(prime_pure_glm,       cout_obs, expo), "\n")
+cat("Gini XGBoost :", gini_norm(prime_pure_XGB_calib, cout_obs, expo), "\n")
+
+```
+
+COURBE DE LORENZ
+
+```{r}
+lorenz_df <- function(pred, cout, expo, model_name) {
+  df       <- data.frame(pred, cout, expo)[order(pred), ]
+  cum_expo <- c(0, cumsum(df$expo) / sum(df$expo))
+  cum_cout <- c(0, cumsum(df$cout) / sum(df$cout))
+  data.frame(cum_expo, cum_cout, model = model_name)
+}
+
+lz_glm <- lorenz_df(prime_pure_glm,       cout_obs, expo, "GLM")
+lz_XGB <- lorenz_df(prime_pure_XGB_calib, cout_obs, expo, "XGBoost")
+lz_all <- rbind(lz_glm, lz_XGB)
+
+ggplot(lz_all, aes(x = cum_expo, y = cum_cout, color = model)) +
+  geom_line(linewidth = 1.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
+  labs(
+    title = "Courbe de Lorenz — GLM vs XGBoost",
+    x     = "Exposition cumulée (triée par prime prédite)",
+    y     = "Coût cumulé",
+    color = "Modèle"
+  ) +
+  theme_minimal()
+
+```
+
+DOUBLE LIFT CHART
+
+```{r}
+test_freq$pred_glm <- prime_pure_glm
+test_freq$pred_XGB <- prime_pure_XGB_calib
+test_freq$cout_tot <- cout_obs
+
+# Déciles basés sur XGBoost
+test_freq$decile <- ntile(test_freq$pred_XGB, 10)
+
+double_lift <- test_freq %>%
+  group_by(decile) %>%
+  summarise(
+    Observe  = sum(cout_tot)             / sum(Exposure),
+    GLM      = sum(pred_glm * Exposure)  / sum(Exposure),
+    XGBoost  = sum(pred_XGB * Exposure)  / sum(Exposure),
+    .groups  = "drop"
+  ) %>%
+  pivot_longer(cols = c(Observe, GLM, XGBoost),
+               names_to  = "Modele",
+               values_to = "Prime")
+
+ggplot(double_lift, aes(x = decile, y = Prime, color = Modele, group = Modele)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(breaks = 1:10) +
+  labs(
+    title = "Double Lift Chart — GLM vs XGBoost",
+    x     = "Décile de risque (trié par XGBoost)",
+    y     = "Prime pure moyenne",
+    color = "Modèle"
+  ) +
+  theme_minimal()
+
+```
+
+DISTRIBUTION DES PRIMES
+
+```{r}
+
+dist_df <- data.frame(
+  Prime  = c(prime_pure_glm, prime_pure_XGB_calib),
+  Modele = rep(c("GLM", "XGBoost"), each = nrow(test_freq))
+)
+
+ggplot(dist_df, aes(x = Prime, fill = Modele)) +
+  geom_density(alpha = 0.4) +
+  xlim(0, quantile(dist_df$Prime, 0.99)) +
+  labs(
+    title = "Distribution des primes pures — GLM vs XGBoost",
+    x     = "Prime pure",
+    y     = "Densité"
+  ) +
+  theme_minimal()
+
+```
+
+## Conclusion
+
+### Perspectives d’amélioration et limites de l’étude
+
+L’altitude moyenne et la superficie des régions avaient été envisagées
+comme variables explicatives potentielles. Ces indicateurs sont
+pertinents : une altitude élevée est généralement associée à des
+conditions climatiques plus sévères (verglas, brouillard, routes
+sinueuses), tandis qu’une grande superficie implique des distances
+parcourues plus importantes et donc une exposition accrue au risque.
+Cependant, après analyse, ces deux variables n’ont pas été intégrées
+dans les modèles finaux. Elles ont principalement servi à explorer la
+construction d’un zonier tarifaire regroupant les régions en zones
+homogènes sur la base de leur sinistralité observée.
+
+La création d’un tel zonier, bien qu’elle permette d’homogénéiser le
+risque géographique, a été écartée car elle complexifiait
+significativement l’étude sans constituer son objectif central. Elle
+reste néanmoins une piste d’amélioration intéressante pour de futures
+itérations.
+
+Afin d’assurer une comparaison équitable entre les approches GLM et
+Machine Learning, les deux familles de modèles ont été entraînées sur
+exactement le même jeu de variables.
+
+Enfin, les montants de sinistres n’ont pas été ajustés en base « As-If »
+(ramenés au niveau 2026 à l’aide d’un indice d’inflation). Cette
+transformation n’était pas requise dans le cadre de cette étude, dont
+l’objectif principal était de comparer les primes pures relatives
+produites par les différents modèles. Une fois une méthodologie retenue,
+les primes pourront être recalibrées sur le niveau tarifaire actuel via
+l’indice NAFF.

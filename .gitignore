@@ -1,0 +1,16 @@
+# R / RStudio
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+.Ruserdata
+
+# Sorties de knit
+*_cache/
+*_files/
+*.html
+*.pdf
+
+# Système
+.DS_Store
+Thumbs.db
