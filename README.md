@@ -2,9 +2,6 @@
 
 Modélisation de la prime pure d'un portefeuille de responsabilité civile automobile selon l'approche **fréquence × sévérité**, et comparaison de deux méthodes : les **modèles linéaires généralisés (GLM)** et le **gradient boosting (XGBoost)**.
 
-Projet réalisé dans le cadre du cours de tarification du Master Actuariat de l'**ISFA** (Lyon), année 2025–2026.
-
-**Auteurs :** Joannie Jatsa Feugho, Gildas Ketchatcham, Dibal Pandi Moussodji-Moudouhi
 **Langage :** R (R Markdown)
 
 ---
